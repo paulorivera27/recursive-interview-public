@@ -83,7 +83,7 @@ logger.info("CORS middleware configured for local dev origins")
 # -------------------------
 # Data store
 # -------------------------
-EXERCISES_JSON_URI = ""
+EXERCISES_JSON_URI = os.getenv("EXERCISES_URL")
 EXERCISES_BEARER_TOKEN = os.getenv("EXERCISES_BEARER_TOKEN")
 
 # Attempt load; fallback to seeds if empty
@@ -126,15 +126,17 @@ def get_exercise_or_none(ex_id: int) -> Optional[Exercise]:
 VALID_FOCUS_AREAS = {"Full Body", "Upper Body", "Lower Body", "Core & Balance", "Cardio"}
 
 # Maps user-facing equipment label → allowed Exercise.equipment values.
-# None in the set means bodyweight (equipment=None) is always included.
+# None in the list covers seed data bodyweight (equipment=None).
+# "Body Weight" covers remote data bodyweight.
+# "Free Weight" covers all free-weight exercises in remote data (dumbbells, barbells, kettlebells).
 # A dict value of None means "Full Gym" — all exercises are permitted.
 _EQUIPMENT_ALLOWED: Dict[str, Optional[List[Optional[str]]]] = {
-    "No Equipment":   [None],
-    "Dumbbells":      [None, "Dumbbells"],
-    "Kettlebell":     [None, "Kettlebell"],
-    "Pull-up Bar":    [None, "Pull-up Bar"],
-    "Resistance Band": [None, "Resistance Band"],
-    "Full Gym":       None,  # all exercises allowed
+    "No Equipment":    [None, "Body Weight"],
+    "Dumbbells":       [None, "Body Weight", "Free Weight"],
+    "Kettlebell":      [None, "Body Weight", "Free Weight"],
+    "Pull-up Bar":     [None, "Body Weight"],
+    "Resistance Band": [None, "Body Weight", "Other"],
+    "Full Gym":        None,  # all exercises allowed
 }
 VALID_EQUIPMENT = set(_EQUIPMENT_ALLOWED.keys())
 
@@ -441,6 +443,11 @@ def fitflow_generate(payload: FitflowGenerateRequest):
     available = _filter_exercises_by_equipment(EXERCISES, payload.equipment_list)
     if not available:
         raise HTTPException(status_code=400, detail="No exercises available for the selected equipment")
+    if not any(e.type in {"cardio", "mobility"} for e in available):
+        raise HTTPException(
+            status_code=400,
+            detail="Selected equipment has no cardio or mobility exercises available for warm-up and cool-down",
+        )
 
     exercise_catalog = [
         {
@@ -454,18 +461,20 @@ def fitflow_generate(payload: FitflowGenerateRequest):
     ]
 
     # --- SWIFT-005: AI generation with 5/50/5 constraint ---
-    system_prompt = """You are a professional workout planner. Generate a structured 60-minute workout split into:
-- warm_up: 5 minutes of light mobility/cardio (duration_seconds per exercise, total ~300s)
-- main_set: 50 minutes focused on the given focus area
-- cool_down: 5 minutes of stretching/mobility (duration_seconds per exercise, total ~300s)
+    system_prompt = """You are a professional workout planner. Generate a structured 60-minute workout split into three sections:
+- warm_up: exactly 5 minutes of gentle movement to raise heart rate and loosen joints
+- main_set: exactly 50 minutes of training focused on the given focus area
+- cool_down: exactly 5 minutes of static stretching and mobility work to lower heart rate
 
 Rules:
 1. Use ONLY exercises from the provided catalog (exact exercise_id and name).
-2. Strength exercises: use sets + reps (omit duration_seconds).
-3. Cardio/mobility exercises: use duration_seconds (omit sets/reps).
-4. Never place two exercises with the same muscle_group back-to-back without a different muscle group in between.
-5. In main_set, >60% of exercises must target the requested focus area.
-6. Return ONLY valid JSON — no markdown, no extra text:
+2. warm_up and cool_down MUST use ONLY exercises whose "type" is "cardio" or "mobility". Never put a "strength" exercise in warm_up or cool_down.
+3. main_set may use any exercise type.
+4. For exercises with type "strength": provide sets + reps, set duration_seconds to null.
+5. For exercises with type "cardio" or "mobility": provide duration_seconds, set sets and reps to null.
+6. Never place two exercises with the same muscle_group back-to-back.
+7. In main_set, >60% of exercises must target the requested focus area.
+8. Return ONLY valid JSON — no markdown, no extra text:
 {
   "name": string,
   "warm_up":   { "exercises": [ { "exercise_id": int, "name": str, "sets": int|null, "reps": int|null, "duration_seconds": int|null, "notes": str|null, "muscle_group": str, "equipment": str|null } ] },

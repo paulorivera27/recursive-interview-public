@@ -1,11 +1,21 @@
 import React, { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { Exercise, Workout, WorkoutCreate, WorkoutItem } from "./types";
+import type {
+  Exercise,
+  Workout,
+  WorkoutCreate,
+  WorkoutItem,
+  FitflowGenerateResponse,
+} from "./types";
 import * as api from "./api";
 
 type ExerciseType = "strength" | "cardio" | "mobility";
+type FfStep = "closed" | "equipment" | "focus" | "generating" | "result";
 
-function getExerciseById(exercises: Exercise[], id: number): Exercise | undefined {
+function getExerciseById(
+  exercises: Exercise[],
+  id: number,
+): Exercise | undefined {
   return exercises.find((e) => e.id === id);
 }
 
@@ -28,6 +38,15 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>("");
 
+  // FitFlow wizard
+  const [ffStep, setFfStep] = useState<FfStep>("closed");
+  const [ffEquipment, setFfEquipment] = useState<string[]>([]);
+  const [ffFocusArea, setFfFocusArea] = useState("");
+  const [ffResult, setFfResult] = useState<FitflowGenerateResponse | null>(
+    null,
+  );
+  const [ffError, setFfError] = useState("");
+
   // Distinct filter options from the full catalog
   const muscleGroups = useMemo(() => {
     const set = new Set(allExercises.map((e) => e.muscle_group));
@@ -35,7 +54,11 @@ export default function App() {
   }, [allExercises]);
 
   // (initial data now loaded via react-query)
-  const { data: initData, isLoading: initLoading, error: initError } = useQuery<{ exercises: Exercise[]; workouts: Workout[] }, Error>({
+  const {
+    data: initData,
+    isLoading: initLoading,
+    error: initError,
+  } = useQuery<{ exercises: Exercise[]; workouts: Workout[] }, Error>({
     queryKey: ["initial"],
     queryFn: api.getInitialData,
     refetchOnWindowFocus: false,
@@ -89,7 +112,11 @@ export default function App() {
     setItems((prev) => prev.filter((_, i) => i !== idx));
   }
 
-  function updateItemNumber<K extends keyof WorkoutItem>(idx: number, key: K, value: string) {
+  function updateItemNumber<K extends keyof WorkoutItem>(
+    idx: number,
+    key: K,
+    value: string,
+  ) {
     setItems((prev) => {
       const next = [...prev];
       const n = value.trim() === "" ? undefined : Number(value);
@@ -123,12 +150,15 @@ export default function App() {
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         const ex = getExerciseById(allExercises, it.exercise_id);
-        if (!ex) throw new Error(`Item ${i + 1}: Exercise not found (id=${it.exercise_id})`);
+        if (!ex)
+          throw new Error(
+            `Item ${i + 1}: Exercise not found (id=${it.exercise_id})`,
+          );
         const hasSetsReps = it.sets !== undefined && it.reps !== undefined;
         const hasDuration = it.duration_seconds !== undefined;
         if (!hasSetsReps && !hasDuration) {
           throw new Error(
-            `Item ${i + 1}: Provide sets & reps for strength or duration_seconds for cardio/mobility`
+            `Item ${i + 1}: Provide sets & reps for strength or duration_seconds for cardio/mobility`,
           );
         }
       }
@@ -165,6 +195,52 @@ export default function App() {
     }
   }
 
+  const EQUIPMENT_OPTIONS = [
+    "No Equipment",
+    "Dumbbells",
+    "Kettlebell",
+    "Full Gym",
+    "Resistance Band",
+    "Pull-up Bar",
+  ];
+  const FOCUS_AREAS = [
+    "Full Body",
+    "Upper Body",
+    "Lower Body",
+    "Core & Balance",
+    "Cardio",
+  ];
+
+  function toggleEquipment(opt: string) {
+    setFfEquipment((prev) =>
+      prev.includes(opt) ? prev.filter((e) => e !== opt) : [...prev, opt],
+    );
+  }
+
+  function resetFitflow() {
+    setFfStep("closed");
+    setFfEquipment([]);
+    setFfFocusArea("");
+    setFfResult(null);
+    setFfError("");
+  }
+
+  async function runGenerate() {
+    try {
+      setFfStep("generating");
+      setFfError("");
+      const result = await api.generateFitflow({
+        equipment_list: ffEquipment,
+        focus_area: ffFocusArea,
+      });
+      setFfResult(result);
+      setFfStep("result");
+    } catch (e: any) {
+      setFfError(e?.message ?? String(e));
+      setFfStep("focus");
+    }
+  }
+
   return (
     <div className="app">
       <header className="header">
@@ -174,6 +250,19 @@ export default function App() {
           {error && <span className="error">{error}</span>}
         </div>
       </header>
+
+      <section className="fitflow-entry">
+        <button className="fitflow-card" onClick={() => setFfStep("equipment")}>
+          <span className="fitflow-card-icon">⚡</span>
+          <div className="fitflow-card-text">
+            <div className="fitflow-card-title">Generate 60-Min AI Workout</div>
+            <div className="fitflow-card-sub">
+              5 min warm-up · 50 min main set · 5 min cool-down
+            </div>
+          </div>
+          <span className="btn primary">Start →</span>
+        </button>
+      </section>
 
       <main className="content">
         <section className="panel left">
@@ -228,7 +317,9 @@ export default function App() {
                 </button>
               </li>
             ))}
-            {exercises.length === 0 && <div className="muted">No exercises found.</div>}
+            {exercises.length === 0 && (
+              <div className="muted">No exercises found.</div>
+            )}
           </ul>
         </section>
 
@@ -249,8 +340,13 @@ export default function App() {
                 return (
                   <div key={idx} className="builder-item">
                     <div className="builder-head">
-                      <div className="title">{ex?.name ?? `Exercise #${it.exercise_id}`}</div>
-                      <button className="btn btn-danger" onClick={() => removeItem(idx)}>
+                      <div className="title">
+                        {ex?.name ?? `Exercise #${it.exercise_id}`}
+                      </div>
+                      <button
+                        className="btn btn-danger"
+                        onClick={() => removeItem(idx)}
+                      >
                         Remove
                       </button>
                     </div>
@@ -264,7 +360,9 @@ export default function App() {
                             type="number"
                             min={1}
                             value={it.sets ?? ""}
-                            onChange={(e) => updateItemNumber(idx, "sets", e.target.value)}
+                            onChange={(e) =>
+                              updateItemNumber(idx, "sets", e.target.value)
+                            }
                           />
                         </label>
                         <label className="label">
@@ -274,7 +372,9 @@ export default function App() {
                             type="number"
                             min={1}
                             value={it.reps ?? ""}
-                            onChange={(e) => updateItemNumber(idx, "reps", e.target.value)}
+                            onChange={(e) =>
+                              updateItemNumber(idx, "reps", e.target.value)
+                            }
                           />
                         </label>
                       </div>
@@ -287,7 +387,13 @@ export default function App() {
                             type="number"
                             min={1}
                             value={it.duration_seconds ?? ""}
-                            onChange={(e) => updateItemNumber(idx, "duration_seconds", e.target.value)}
+                            onChange={(e) =>
+                              updateItemNumber(
+                                idx,
+                                "duration_seconds",
+                                e.target.value,
+                              )
+                            }
                           />
                         </label>
                       </div>
@@ -306,10 +412,18 @@ export default function App() {
                   </div>
                 );
               })}
-              {items.length === 0 && <div className="muted">No items yet. Add exercises from the list.</div>}
+              {items.length === 0 && (
+                <div className="muted">
+                  No items yet. Add exercises from the list.
+                </div>
+              )}
             </div>
 
-            <button className="btn primary" onClick={saveWorkout} disabled={items.length === 0}>
+            <button
+              className="btn primary"
+              onClick={saveWorkout}
+              disabled={items.length === 0}
+            >
               Save Workout
             </button>
           </div>
@@ -323,17 +437,146 @@ export default function App() {
                     <div className="title">{w.name}</div>
                     <div className="sub">{w.items.length} items</div>
                   </div>
-                  <button className="btn btn-danger" onClick={() => deleteWorkout(w.id)}>
+                  <button
+                    className="btn btn-danger"
+                    onClick={() => deleteWorkout(w.id)}
+                  >
                     Delete
                   </button>
                 </li>
               ))}
-              {workouts.length === 0 && <div className="muted">No saved workouts.</div>}
+              {workouts.length === 0 && (
+                <div className="muted">No saved workouts.</div>
+              )}
             </ul>
           </div>
         </section>
       </main>
       <footer className="footer">Backend API at /api • React + Vite</footer>
+
+      {ffStep !== "closed" && (
+        <div
+          className="fitflow-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) resetFitflow();
+          }}
+        >
+          <div className="fitflow-modal">
+            {ffStep === "equipment" && (
+              <div className="fitflow-step">
+                <h2>What equipment do you have?</h2>
+                <p className="fitflow-hint">Select all that apply</p>
+                <div className="chip-group">
+                  {EQUIPMENT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt}
+                      className={`chip${ffEquipment.includes(opt) ? " selected" : ""}`}
+                      onClick={() => toggleEquipment(opt)}
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                </div>
+                <div className="fitflow-actions">
+                  <button className="btn" onClick={resetFitflow}>
+                    Cancel
+                  </button>
+                  <button
+                    className="btn primary"
+                    disabled={ffEquipment.length === 0}
+                    onClick={() => setFfStep("focus")}
+                  >
+                    Next →
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {ffStep === "focus" && (
+              <div className="fitflow-step">
+                <h2>What's your focus today?</h2>
+                <p className="fitflow-hint">Pick one</p>
+                <div className="chip-group">
+                  {FOCUS_AREAS.map((area) => (
+                    <button
+                      key={area}
+                      className={`chip${ffFocusArea === area ? " selected" : ""}`}
+                      onClick={() => setFfFocusArea(area)}
+                    >
+                      {area}
+                    </button>
+                  ))}
+                </div>
+                <div className="fitflow-actions">
+                  <button
+                    className="btn"
+                    onClick={() => setFfStep("equipment")}
+                  >
+                    ← Back
+                  </button>
+                  <button
+                    className="btn primary"
+                    disabled={!ffFocusArea}
+                    onClick={runGenerate}
+                  >
+                    Generate Workout
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {ffStep === "generating" && (
+              <div className="fitflow-step fitflow-loading">
+                <div className="fitflow-spinner" />
+                <p>Building your 60-min workout…</p>
+              </div>
+            )}
+
+            {ffStep === "result" && ffResult && (
+              <div className="fitflow-step fitflow-result">
+                <div className="fitflow-result-header">
+                  <h2>{ffResult.name}</h2>
+                  <button className="btn" onClick={resetFitflow}>
+                    ✕ Close
+                  </button>
+                </div>
+                {ffError && <div className="error">{ffError}</div>}
+                {(["warm_up", "main_set", "cool_down"] as const).map((key) => {
+                  const section = ffResult[key];
+                  return (
+                    <div key={key} className="fitflow-section">
+                      <div className="fitflow-section-header">
+                        <span className="fitflow-section-label">
+                          {section.label}
+                        </span>
+                        <span className="fitflow-section-time">
+                          {section.duration_minutes} min
+                        </span>
+                      </div>
+                      <div className="fitflow-exercises">
+                        {section.exercises.map((ex, i) => (
+                          <div key={i} className="fitflow-exercise-card">
+                            <div className="fitflow-ex-name">{ex.name}</div>
+                            <div className="fitflow-ex-meta">
+                              {ex.sets && ex.reps
+                                ? `${ex.sets} × ${ex.reps} reps`
+                                : ex.duration_seconds
+                                  ? `${ex.duration_seconds}s`
+                                  : "—"}
+                              {" · "}
+                              {ex.muscle_group}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

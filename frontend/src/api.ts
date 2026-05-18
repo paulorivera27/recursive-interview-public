@@ -1,4 +1,10 @@
-import type { Exercise, Workout, WorkoutCreate } from "./types";
+import type {
+  Exercise,
+  Workout,
+  WorkoutCreate,
+  FitflowGenerateRequest,
+  FitflowGenerateResponse,
+} from "./types";
 
 function buildQuery(params: Record<string, string | undefined>) {
   const qs = new URLSearchParams();
@@ -82,13 +88,22 @@ export async function deleteWorkout(id: number): Promise<void> {
 }
 
 // Cached initial data loader; clears cache on failure so a subsequent call can retry once
-let initialDataPromise: Promise<{ exercises: Exercise[]; workouts: Workout[] }> | null = null;
-export async function getInitialData(): Promise<{ exercises: Exercise[]; workouts: Workout[] }> {
+let initialDataPromise: Promise<{
+  exercises: Exercise[];
+  workouts: Workout[];
+}> | null = null;
+export async function getInitialData(): Promise<{
+  exercises: Exercise[];
+  workouts: Workout[];
+}> {
   if (initialDataPromise) return initialDataPromise;
   initialDataPromise = (async () => {
     // Gate on health to avoid multiple failing proxy attempts when backend is down
     await getHealth();
-    const [exercises, workouts] = await Promise.all([getExercises(), getWorkouts()]);
+    const [exercises, workouts] = await Promise.all([
+      getExercises(),
+      getWorkouts(),
+    ]);
     return { exercises, workouts };
   })();
   try {
@@ -98,4 +113,14 @@ export async function getInitialData(): Promise<{ exercises: Exercise[]; workout
     initialDataPromise = null;
     throw e;
   }
+}
+
+export async function generateFitflow(
+  payload: FitflowGenerateRequest,
+): Promise<FitflowGenerateResponse> {
+  return fetchJson(`${API_BASE}/fitflow/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
