@@ -2,11 +2,12 @@ from typing import List, Optional, Dict
 import os
 import logging
 import json
+import uuid
 from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Schemas (re-exported for backward compatibility with tests)
 from backend.schemas import (
@@ -19,6 +20,10 @@ from backend.schemas import (
     ChatResult,
     AIWorkoutPlan,
     AIWorkoutProgram,
+    FitflowExerciseItem,
+    FitflowSection,
+    FitflowGenerateRequest,
+    FitflowGenerateResponse,
 )
 
 # Services
@@ -63,7 +68,8 @@ else:
     logger.info("OpenAI client not configured; AI routes will return 500 until configured")
 
 # CORS (allow React dev server ports in dev)
-ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,*")
+# Default intentionally omits wildcard "*" — set ALLOWED_ORIGINS env var explicitly if wider access is needed.
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
 allow_origins = [o.strip() for o in ALLOWED_ORIGINS.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
@@ -115,6 +121,36 @@ def get_exercise_or_none(ex_id: int) -> Optional[Exercise]:
 
 
 # -------------------------
+# FitFlow constants & helpers (SWIFT-006)
+# -------------------------
+VALID_FOCUS_AREAS = {"Full Body", "Upper Body", "Lower Body", "Core & Balance", "Cardio"}
+
+# Maps user-facing equipment label → allowed Exercise.equipment values.
+# None in the set means bodyweight (equipment=None) is always included.
+# A dict value of None means "Full Gym" — all exercises are permitted.
+_EQUIPMENT_ALLOWED: Dict[str, Optional[List[Optional[str]]]] = {
+    "No Equipment":   [None],
+    "Dumbbells":      [None, "Dumbbells"],
+    "Kettlebell":     [None, "Kettlebell"],
+    "Pull-up Bar":    [None, "Pull-up Bar"],
+    "Resistance Band": [None, "Resistance Band"],
+    "Full Gym":       None,  # all exercises allowed
+}
+VALID_EQUIPMENT = set(_EQUIPMENT_ALLOWED.keys())
+
+
+def _filter_exercises_by_equipment(exercises: List[Exercise], equipment_list: List[str]) -> List[Exercise]:
+    if "Full Gym" in equipment_list:
+        return exercises
+    allowed: set = {None}  # bodyweight always included
+    for label in equipment_list:
+        mapping = _EQUIPMENT_ALLOWED.get(label)
+        if mapping is not None:
+            allowed.update(mapping)
+    return [e for e in exercises if e.equipment in allowed]
+
+
+# -------------------------
 # Routes
 # -------------------------
 @app.get("/api/health")
@@ -129,8 +165,12 @@ def ai_chat(payload: ChatRequest):
         logger.error("AI chat requested but AI client not configured")
         raise HTTPException(status_code=500, detail="AI not configured: install 'openai' and set OPENAI_API_KEY on the server")
 
+    _ALLOWED_ROLES = {"user", "assistant"}
     messages: List[Dict[str, str]] = []
     if payload.messages:
+        for m in payload.messages:
+            if m.role not in _ALLOWED_ROLES:
+                raise HTTPException(status_code=400, detail=f"Invalid role '{m.role}'. Allowed: user, assistant")
         messages = [{"role": m.role, "content": m.content} for m in payload.messages]
     elif payload.prompt:
         messages = [{"role": "user", "content": payload.prompt}]
@@ -152,13 +192,13 @@ def ai_chat(payload: ChatRequest):
         return ChatResult(reply=reply, model=model)
     except Exception as e:  # pragma: no cover (network)
         logger.error("AI request failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"AI request failed: {e}")
+        raise HTTPException(status_code=500, detail="AI request failed")
 
 
 class AIPlanRequest(BaseModel):
-    prompt: str
-    model: Optional[str] = None
-    name: Optional[str] = None
+    prompt: str = Field(max_length=2000)
+    model: Optional[str] = Field(default=None, max_length=100)
+    name: Optional[str] = Field(default=None, max_length=200)
 
 
 @app.post("/api/ai/plan", response_model=AIWorkoutPlan)
@@ -218,13 +258,13 @@ Use realistic values. Do not include any text outside the JSON.
         return plan
     except Exception as e:
         logger.error("AI plan generation failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"AI plan generation failed: {e}")
+        raise HTTPException(status_code=500, detail="AI plan generation failed")
 
 
 class AIProgramRequest(BaseModel):
-    prompt: str
-    model: Optional[str] = None
-    name: Optional[str] = None
+    prompt: str = Field(max_length=2000)
+    model: Optional[str] = Field(default=None, max_length=100)
+    name: Optional[str] = Field(default=None, max_length=200)
 
 
 @app.post("/api/ai/program", response_model=AIWorkoutProgram)
@@ -287,7 +327,7 @@ Use realistic values. Do not include any text outside the JSON.
         return program
     except Exception as e:
         logger.error("AI program generation failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"AI program generation failed: {e}")
+        raise HTTPException(status_code=500, detail="AI program generation failed")
 
 
 @app.get("/api/exercises", response_model=List[Exercise])
@@ -371,6 +411,129 @@ def delete_workout(workout_id: int):
         raise HTTPException(status_code=404, detail="Workout not found")
     logger.info("Deleted workout id=%d", workout_id)
     return
+
+
+# -------------------------
+# FitFlow Generator endpoint (SWIFT-004 / SWIFT-005 / SWIFT-006)
+# -------------------------
+@app.post("/api/fitflow/generate", response_model=FitflowGenerateResponse)
+def fitflow_generate(payload: FitflowGenerateRequest):
+    if not (client and os.getenv("OPENAI_API_KEY")):
+        logger.error("fitflow generate requested but AI client not configured")
+        raise HTTPException(status_code=500, detail="AI not configured: set OPENAI_API_KEY on the server")
+
+    # --- Input validation (AC 4.2 / AC 4.5) ---
+    if not payload.equipment_list:
+        raise HTTPException(status_code=400, detail="equipment_list must not be empty")
+    invalid_eq = [e for e in payload.equipment_list if e not in VALID_EQUIPMENT]
+    if invalid_eq:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid equipment: {invalid_eq}. Valid options: {sorted(VALID_EQUIPMENT)}",
+        )
+    if payload.focus_area not in VALID_FOCUS_AREAS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid focus_area '{payload.focus_area}'. Valid options: {sorted(VALID_FOCUS_AREAS)}",
+        )
+
+    # --- SWIFT-006: filter exercise pool by equipment ---
+    available = _filter_exercises_by_equipment(EXERCISES, payload.equipment_list)
+    if not available:
+        raise HTTPException(status_code=400, detail="No exercises available for the selected equipment")
+
+    exercise_catalog = [
+        {
+            "exercise_id": e.id,
+            "name": e.name,
+            "muscle_group": e.muscle_group,
+            "equipment": e.equipment,
+            "type": e.type,
+        }
+        for e in available
+    ]
+
+    # --- SWIFT-005: AI generation with 5/50/5 constraint ---
+    system_prompt = """You are a professional workout planner. Generate a structured 60-minute workout split into:
+- warm_up: 5 minutes of light mobility/cardio (duration_seconds per exercise, total ~300s)
+- main_set: 50 minutes focused on the given focus area
+- cool_down: 5 minutes of stretching/mobility (duration_seconds per exercise, total ~300s)
+
+Rules:
+1. Use ONLY exercises from the provided catalog (exact exercise_id and name).
+2. Strength exercises: use sets + reps (omit duration_seconds).
+3. Cardio/mobility exercises: use duration_seconds (omit sets/reps).
+4. Never place two exercises with the same muscle_group back-to-back without a different muscle group in between.
+5. In main_set, >60% of exercises must target the requested focus area.
+6. Return ONLY valid JSON — no markdown, no extra text:
+{
+  "name": string,
+  "warm_up":   { "exercises": [ { "exercise_id": int, "name": str, "sets": int|null, "reps": int|null, "duration_seconds": int|null, "notes": str|null, "muscle_group": str, "equipment": str|null } ] },
+  "main_set":  { "exercises": [ ... ] },
+  "cool_down": { "exercises": [ ... ] }
+}"""
+
+    user_prompt = (
+        f"Focus area: {payload.focus_area}\n"
+        f"Equipment selected: {', '.join(payload.equipment_list)}\n"
+        f"Available exercise catalog (use ONLY these):\n{json.dumps(exercise_catalog)}"
+    )
+
+    model = payload.model or OPENAI_MODEL_DEFAULT
+    logger.info(
+        "fitflow generate focus=%s equipment=%s available_exercises=%d",
+        payload.focus_area, payload.equipment_list, len(available),
+    )
+
+    try:
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.3,
+        )
+        raw = completion.choices[0].message.content or "{}"
+        data = json.loads(raw)
+
+        def _parse_section(raw_section: dict, label: str, duration_minutes: int) -> FitflowSection:
+            exercises = [
+                FitflowExerciseItem(
+                    exercise_id=item["exercise_id"],
+                    name=item["name"],
+                    sets=item.get("sets"),
+                    reps=item.get("reps"),
+                    duration_seconds=item.get("duration_seconds"),
+                    notes=item.get("notes"),
+                    muscle_group=item.get("muscle_group", ""),
+                    equipment=item.get("equipment"),
+                )
+                for item in raw_section.get("exercises", [])
+            ]
+            return FitflowSection(label=label, duration_minutes=duration_minutes, exercises=exercises)
+
+        response = FitflowGenerateResponse(
+            workout_session_id=str(uuid.uuid4()),
+            name=data.get("name", f"{payload.focus_area} 60-Minute Workout"),
+            warm_up=_parse_section(data.get("warm_up", {}), "Warm-Up", 5),
+            main_set=_parse_section(data.get("main_set", {}), "Main Set", 50),
+            cool_down=_parse_section(data.get("cool_down", {}), "Cool-Down", 5),
+        )
+        logger.info(
+            "fitflow generate success session_id=%s warm_up=%d main=%d cool_down=%d",
+            response.workout_session_id,
+            len(response.warm_up.exercises),
+            len(response.main_set.exercises),
+            len(response.cool_down.exercises),
+        )
+        return response
+    except json.JSONDecodeError as e:
+        logger.error("fitflow generate: AI returned invalid JSON: %s", e)
+        raise HTTPException(status_code=500, detail="Generation failed: invalid response from AI")
+    except Exception as e:
+        logger.error("fitflow generate failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="fitflow generation failed")
 
 
 # Root endpoint
